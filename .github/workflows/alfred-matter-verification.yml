@@ -1,0 +1,205 @@
+name: Isolated Roomba Matter comparison
+
+on:
+  push:
+    branches: [verify/alfred-matter]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, 26]
+        subject:
+          - { name: release, ref: refs/tags/v3.0.4 }
+          - { name: pr248, ref: 173d988c5ff50e2eb6af501260e0b3ef016794dd }
+          - { name: pr250, ref: 57a9228b0f88758cdb2539ded62d7c1b6b3612ec }
+        include:
+          - node: 26
+            subject: { name: latest, ref: 1f33fe4dd353df78c3ef7c7df957f836b37a8472 }
+    name: ${{ matrix.subject.name }} / Node ${{ matrix.node }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: homebridge-plugins/homebridge-roomba
+          ref: ${{ matrix.subject.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Record tested source and runtime
+        run: |
+          git rev-parse HEAD
+          node --version
+          npm --version
+          node -p 'JSON.stringify(require("./package.json").engines)'
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Official lint
+        run: npm run lint
+      - name: Official build
+        if: success() || failure()
+        run: npm run build
+      - name: Official test suite
+        if: success() || failure()
+        run: npm test
+      - name: Real offline endpoints on Homebridge 2.5.1 and 2.6.0
+        if: matrix.node == 26 && (success() || failure())
+        env:
+          SUBJECT: ${{ matrix.subject.name }}
+        shell: bash
+        run: |
+          failed=0
+          for version in 2.5.1 2.6.0; do
+            fixture="$RUNNER_TEMP/homebridge-$version"
+            npm install --prefix "$fixture" --no-audit --no-fund "homebridge@$version"
+            HB_DIR="$fixture/node_modules/homebridge" timeout 90s node --input-type=module <<'SMOKE' || failed=1
+          import assert from 'node:assert/strict'
+          import { inspect } from 'node:util'
+          import { createRequire } from 'node:module'
+          import { mkdtemp, rm } from 'node:fs/promises'
+          import { join } from 'node:path'
+          import { pathToFileURL } from 'node:url'
+          import { RoboticVacuumCleaner } from './dist/matterAccessory.js'
+          import { createPlatformProxy } from './dist/index.js'
+
+          const root = process.env.HB_DIR
+          const req = createRequire(join(root, 'package.json'))
+          const { version } = req('./package.json')
+          const { uuid } = req('@homebridge/hap-nodejs')
+          const hbImport = rel => import(pathToFileURL(join(root, rel)).href)
+          const { MatterServer } = await hbImport('lib/matter/server.js')
+          const { deviceTypes } = await hbImport('lib/matter/index.js')
+          const subject = process.env.SUBJECT
+          const rootDir = await mkdtemp(join(process.cwd(), '.rvc-offline-'))
+          const { User } = await hbImport('lib/user.js')
+          User.setStoragePath(rootDir)
+          const plugin = '@homebridge-plugins/homebridge-roomba'
+          const settings = { storagePath: rootDir, port: 5661, uniqueId: 'RVCFIXTURE0001',
+            displayName: 'Isolated RVC', manufacturer: 'Synthetic', model: 'Fixture',
+            firmwareRevision: '1.0.0', serialNumber: 'RVCFIXTURE0001', hideQRCode: true,
+            deferOnline: true, networkInterfaces: ['lo'] }
+          const log = { info() {}, debug() {}, warn() {}, error() {} }
+          const report = (item, data) => console.log('RVC-EVIDENCE', JSON.stringify({ version, subject, item, ...data }))
+          let server = new MatterServer(settings)
+          const accepted = []
+          const actualRejected = []
+          const failures = []
+
+          try {
+            await server.start()
+            for (const [name, sku, supported] of [['legacy', 'R690000', false], ['multi-pass', 'R960000', true], ['mop-only', 'm611000', false]]) {
+              const calls = []
+              const pushes = []
+              let phase = 'stop'
+              let transportFails = false
+              let twoPass = false
+              const id = 'synthetic-' + name
+              const api = { matter: { uuid, deviceTypes, updateAccessoryState: (...args) => {
+                const result = server.getAccessory(args[0]) ? server.updateAccessoryState(...args) : Promise.resolve()
+                pushes.push({ cluster: args[1], value: args[2], result })
+                return result
+              } } }
+              const fixture = new RoboticVacuumCleaner(api, log, { name, model: sku, sku, blid: id,
+                serialnum: 'TEST' + sku, password: 'synthetic', ipaddress: '192.0.2.10',
+                stopBehaviour: 'home', cleanBehaviour: 'everywhere' }, {})
+              const fake = {
+                clean: async () => { calls.push('clean'); phase = 'run' },
+                pause: async () => { calls.push('pause'); phase = 'stop' },
+                dock: async () => { calls.push('dock'); phase = 'hmUsrDock' },
+                getRobotState: async () => ({ cleanMissionStatus: { phase, cycle: 'clean' } }),
+                setCleaningPassesTwo: async () => {
+                  calls.push('two-pass')
+                  if (!supported) throw new Error('fixture does not support pass selection')
+                  twoPass = true
+                },
+                setCleaningPassesAuto: async () => {
+                  calls.push('automatic')
+                  if (!supported) throw new Error('fixture does not support pass selection')
+                  twoPass = false
+                },
+              }
+              fixture._connect = callback => { void callback(transportFails ? new Error('synthetic transport failure') : null, transportFails ? undefined : fake) }
+              fixture._schedulePoll = () => {}
+              const acc = fixture.toAccessory()
+              assert.equal(new RoboticVacuumCleaner(api, log, { name: 'renamed', blid: id }, {}).UUID, acc.UUID)
+              try {
+                await server.registerAccessory(plugin, 'Roomba', acc)
+                assert.ok(server.getAccessory(acc.UUID), 'real endpoint must be queryable')
+                accepted.push(acc.UUID)
+              } catch (error) {
+                actualRejected.push(acc.UUID)
+                report('registration-error', { name, error: inspect(error, { depth: 2 }).split('
+').slice(0, 8).join(' ') })
+              }
+              const registered = !!server.getAccessory(acc.UUID)
+              report('registration', { name, registered,
+                declaredCleanModes: acc.clusters.rvcCleanMode?.supportedModes ?? [],
+                liveCleanModes: registered ? server.getAccessoryState(acc.UUID, 'rvcCleanMode')?.supportedModes ?? [] : [] })
+
+              try {
+                const run = acc.handlers.rvcRunMode.changeToMode
+                assert.deepEqual(await run({ newMode: 99 }), { status: 1 })
+                assert.deepEqual(await run({ newMode: 1 }), { status: 0 })
+                assert.deepEqual(await run({ newMode: 0 }), { status: 0 })
+                assert.deepEqual(await acc.handlers.rvcOperationalState.goHome(), { errorStateId: 0 })
+                assert.deepEqual(calls, ['clean', 'pause', 'dock', 'dock'])
+                transportFails = true
+                const failedStart = await run({ newMode: 1 })
+                const failedDock = await acc.handlers.rvcOperationalState.goHome()
+                assert.equal(failedDock.errorStateId, 3)
+                transportFails = false
+                const modes = acc.handlers.rvcCleanMode?.changeToMode
+                let unsupported = 'omitted'
+                let preferenceFailure = 'omitted'
+                if (modes) {
+                  unsupported = await modes({ newMode: 99 })
+                  try { await modes({ newMode: 1 }); preferenceFailure = 'none' }
+                  catch { preferenceFailure = 'rejected' }
+                  if (supported) {
+                    assert.equal(twoPass, true)
+                    await modes({ newMode: 0 })
+                    assert.equal(twoPass, false)
+                  }
+                }
+                fixture._mergeCachedStatus(fixture._parseState({ batPct: 100, cleanMissionStatus: { phase: 'charge', cycle: 'none' }, twoPass: supported }))
+                await Promise.all(pushes.map(push => push.result))
+                const state = Object.fromEntries(pushes.map(push => [push.cluster, push.value]))
+                assert.equal(state.rvcOperationalState.operationalState, 66)
+                assert.equal(state.rvcRunMode.currentMode, 0)
+                report('command-and-state', { name, calls, failedStart, failedDock, unsupported, preferenceFailure, state,
+                  liveOperationalState: registered ? server.getAccessoryState(acc.UUID, 'rvcOperationalState')?.operationalState : null })
+              } catch (error) {
+                failures.push(name + ': ' + error.message)
+                report('command-check-error', { name, error: inspect(error, { depth: 2 }) })
+              }
+            }
+
+            await server.stop()
+            server = new MatterServer(settings)
+            await server.start()
+            const restored = accepted.filter(id => !!server.getAccessory(id))
+            report('persistence', { registered: accepted.length, rejected: actualRejected.length, restored: restored.length, sameUUIDs: accepted.every(id => restored.includes(id)) })
+            class Hap {}
+            class Matter {}
+            class BrokenMatter { constructor() { throw new Error('synthetic initializer failure') } }
+            const runtime = { isMatterAvailable: () => true, isMatterEnabled: () => true }
+            assert.ok(new (createPlatformProxy(Hap, Matter))(log, { enableMatter: false }, runtime) instanceof Hap)
+            assert.ok(new (createPlatformProxy(Hap, Matter))(log, {}, {}) instanceof Hap)
+            assert.ok(new (createPlatformProxy(Hap, BrokenMatter))(log, {}, runtime) instanceof Hap)
+            report('hap-fallback', { explicit: true, unavailable: true, constructorFailure: true })
+            assert.deepEqual(failures, [])
+            assert.equal(accepted.length, subject === 'release' || subject === 'latest' ? 0 : 3)
+            assert.equal(restored.length, accepted.length)
+          } finally {
+            await server.stop()
+            await rm(rootDir, { recursive: true, force: true })
+          }
+          SMOKE
+          done
+          exit "$failed"
