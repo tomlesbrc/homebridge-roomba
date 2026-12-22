@@ -134,8 +134,7 @@ jobs:
                 accepted.push(acc.UUID)
               } catch (error) {
                 actualRejected.push(acc.UUID)
-                report('registration-error', { name, error: inspect(error, { depth: 2 }).split('
-').slice(0, 8).join(' ') })
+                report('registration-error', { name, error: inspect(error, { depth: 2 }).split('\n').slice(0, 8).join(' ') })
               }
               const registered = !!server.getAccessory(acc.UUID)
               report('registration', { name, registered,
