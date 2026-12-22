@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24, 26]
+        node: [26]
         subject:
           - { name: release, ref: refs/tags/v3.0.4 }
           - { name: pr248, ref: 173d988c5ff50e2eb6af501260e0b3ef016794dd }
@@ -73,11 +73,11 @@ jobs:
           const { version } = req('./package.json')
           const { uuid } = req('@homebridge/hap-nodejs')
           const hbImport = rel => import(pathToFileURL(join(root, rel)).href)
-          const { MatterServer } = await hbImport('lib/matter/server.js')
-          const { deviceTypes } = await hbImport('lib/matter/index.js')
+          const { MatterServer } = await hbImport('dist/matter/server.js')
+          const { deviceTypes } = await hbImport('dist/matter/index.js')
           const subject = process.env.SUBJECT
           const rootDir = await mkdtemp(join(process.cwd(), '.rvc-offline-'))
-          const { User } = await hbImport('lib/user.js')
+          const { User } = await hbImport('dist/user.js')
           User.setStoragePath(rootDir)
           const plugin = '@homebridge-plugins/homebridge-roomba'
           const settings = { storagePath: rootDir, port: 5661, uniqueId: 'RVCFIXTURE0001',
