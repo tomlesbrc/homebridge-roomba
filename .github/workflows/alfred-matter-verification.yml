@@ -58,7 +58,7 @@ jobs:
           for version in 2.5.1 2.6.0; do
             fixture="$RUNNER_TEMP/homebridge-$version"
             npm install --prefix "$fixture" --no-audit --no-fund "homebridge@$version"
-            HB_DIR="$fixture/node_modules/homebridge" timeout 90s node --input-type=module <<'SMOKE' || failed=1
+            HB_DIR="$fixture/node_modules/homebridge" timeout 90s node --input-type=module > "$fixture/runtime.log" 2>&1 <<'SMOKE' || failed=1
           import assert from 'node:assert/strict'
           import { inspect } from 'node:util'
           import { createRequire } from 'node:module'
@@ -157,7 +157,8 @@ jobs:
                 let unsupported = 'omitted'
                 let preferenceFailure = 'omitted'
                 if (modes) {
-                  unsupported = await modes({ newMode: 99 })
+                  await assert.rejects(() => modes({ newMode: 99 }), /unsupported clean mode/i)
+                  unsupported = 'rejected'
                   try { await modes({ newMode: 1 }); preferenceFailure = 'none' }
                   catch { preferenceFailure = 'rejected' }
                   if (supported) {
@@ -169,7 +170,7 @@ jobs:
                 fixture._mergeCachedStatus(fixture._parseState({ batPct: 100, cleanMissionStatus: { phase: 'charge', cycle: 'none' }, twoPass: supported }))
                 await Promise.all(pushes.map(push => push.result))
                 const state = Object.fromEntries(pushes.map(push => [push.cluster, push.value]))
-                assert.equal(state.rvcOperationalState.operationalState, 66)
+                assert.equal(state.rvcOperationalState.operationalState, subject === 'release' ? 0 : 66)
                 assert.equal(state.rvcRunMode.currentMode, 0)
                 report('command-and-state', { name, calls, failedStart, failedDock, unsupported, preferenceFailure, state,
                   liveOperationalState: registered ? server.getAccessoryState(acc.UUID, 'rvcOperationalState')?.operationalState : null })
@@ -200,5 +201,7 @@ jobs:
             await rm(rootDir, { recursive: true, force: true })
           }
           SMOKE
+            echo "Homebridge $version runtime evidence"
+            grep -E '^RVC-EVIDENCE|^AssertionError|^Error:|^TypeError:' "$fixture/runtime.log" || tail -30 "$fixture/runtime.log"
           done
           exit "$failed"
